@@ -628,16 +628,27 @@ pub(crate) struct BundlePlan {
     pub(crate) entries: Vec<(u8, u8, u8, u32, u8)>,
 }
 
+/// Intel compatibility: a read-only pipeline can still observe a resource
+/// changed by a preceding draw, copy or dispatch while its table stays bound.
+/// Keep descriptors static and their bounds checks intact, but do not promise
+/// static resource contents on Intel. 0/1 permit controlled A/B comparisons.
+fn intel_volatile_srv_policy(vendor_id: Option<u32>, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => vendor_id == Some(0x8086),
+    }
+}
+
 /// The range flags of promoted table SRVs of `shapes` (DXIL shapes, the
-/// integer bit masked off): the views' data is static while a table is set
-/// unless a stage of the pipeline stores, and the bounds checks of raw and
-/// typed buffer views (shapes 11, 10) are kept, so that no driver takes a
-/// buffer view for an unbounded root descriptor.
+/// integer bit masked off): data is static while a table is set only when
+/// the caller can make that promise. Preserve raw and typed-buffer bounds
+/// checks (shapes 11, 10), regardless of the volatility of their data.
 pub(crate) fn table_srv_range_flags(
     shapes: impl IntoIterator<Item = u8>,
-    any_stage_stores: bool,
+    data_may_change: bool,
 ) -> D3D12_DESCRIPTOR_RANGE_FLAGS {
-    let data_flag = if any_stage_stores {
+    let data_flag = if data_may_change {
         D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
     } else {
         D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
@@ -1068,6 +1079,22 @@ impl HostPipeline {
         let any_stage_stores = stages
             .iter()
             .any(|&(s, _, quad)| translation(s, quad, fallback, lean).is_none_or(|t| t.stores));
+        static INTEL_VOLATILE_SRV: OnceLock<bool> = OnceLock::new();
+        let intel_volatile_srv = *INTEL_VOLATILE_SRV.get_or_init(|| {
+            let vendor = host.nr_adapter().map(|desc| desc.VendorId);
+            let setting = std::env::var("LARP_INTEL_VOLATILE_SRV").ok();
+            let enabled = intel_volatile_srv_policy(vendor, setting.as_deref());
+            tracing::info!(
+                enabled,
+                ?vendor,
+                "host pipeline: promoted SRV data volatility (LARP_INTEL_VOLATILE_SRV)"
+            );
+            enabled
+        });
+        // The root signature contract is about data changing while a table
+        // remains bound, not solely about whether this pipeline's own stages
+        // write. On Intel, use the conservative contract for promoted SRVs.
+        let table_data_may_change = any_stage_stores || intel_volatile_srv;
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -1290,7 +1317,7 @@ impl HostPipeline {
             // (`HostShader::table_srv_split`).
             let (own_tables, bundled) = t.table_srv_split();
             for &(t_reg, table_slot, entry, encoded_shape) in own_tables {
-                let range_flags = table_srv_range_flags([encoded_shape], any_stage_stores);
+                let range_flags = table_srv_range_flags([encoded_shape], table_data_may_change);
                 ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: 1,
@@ -1326,7 +1353,7 @@ impl HostPipeline {
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(first_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
-                    Flags: table_srv_range_flags(bundled.iter().map(|e| e.3), any_stage_stores),
+                    Flags: table_srv_range_flags(bundled.iter().map(|e| e.3), table_data_may_change),
                     OffsetInDescriptorsFromTableStart: 0,
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
@@ -2823,6 +2850,33 @@ mod tests {
         let after_null_layout = state.describe().to_owned();
         assert_ne!(after_null_layout, after_unknown);
         assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn intel_volatile_srv_policy_preserves_other_vendors_and_allows_ab() {
+        assert!(intel_volatile_srv_policy(Some(0x8086), None));
+        assert!(intel_volatile_srv_policy(Some(0x8086), Some("invalid")));
+        assert!(!intel_volatile_srv_policy(Some(0x8086), Some("0")));
+        assert!(!intel_volatile_srv_policy(Some(0x10de), None));
+        assert!(!intel_volatile_srv_policy(Some(0x1002), None));
+        assert!(!intel_volatile_srv_policy(None, None));
+        assert!(intel_volatile_srv_policy(Some(0x1002), Some("1")));
+    }
+
+    #[test]
+    fn intel_volatile_srv_keeps_bounds_and_does_not_make_descriptors_volatile() {
+        let data_may_change = intel_volatile_srv_policy(Some(0x8086), None);
+        let volatile = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        let bounds = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS;
+        // A read-only texture, a raw-buffer table and a mixed bundle all
+        // preserve static descriptor contents but permit resource writes.
+        assert_eq!(table_srv_range_flags([2], data_may_change), volatile);
+        assert_eq!(table_srv_range_flags([11], data_may_change), volatile | bounds);
+        assert_eq!(table_srv_range_flags([2, 0x8A, 7], data_may_change), volatile | bounds);
+        assert_eq!(
+            table_srv_range_flags([2], false),
+            D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
     }
 
     #[test]
