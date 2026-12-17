@@ -1,0 +1,39 @@
+name: Xe2 experimental Windows build
+
+on:
+  push:
+    branches:
+      - build/xe2-test-win64
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pnpm
+        run: npm install --global pnpm@11.21.0
+      - name: Test command-list grouping
+        run: cargo test --locked --lib -p larp-gpu group_plan_tests
+      - name: Build Windows portable package
+        run: .\scripts\build-release.ps1 -SkipInstaller
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-xe2-win64-test
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
