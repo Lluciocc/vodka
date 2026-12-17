@@ -10866,6 +10866,16 @@ impl Host {
         Ok(value)
     }
 
+    /// Submit one logical group, optionally limiting the number of native
+    /// command lists in each ExecuteCommandLists call for driver investigation.
+    /// Keep fence marks and queue ordering at the existing group boundaries.
+    fn execute_list_batch(&self, queue: usize, lists: &[Option<ID3D12CommandList>]) {
+        for chunk in submission_chunks(lists, execute_chunk_size()) {
+            // SAFETY: closed lists and our queue; the caller holds the submission lock.
+            unsafe { crate::residency::execute(&self.queues[queue], chunk) };
+        }
+    }
+
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -10880,8 +10890,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            self.execute_list_batch(queue, lists);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10918,8 +10927,7 @@ impl Host {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::cardzones::sending(self, queue);
-                    // SAFETY: closed lists and our queue.
-                    unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    self.execute_list_batch(queue, &lists[a..b]);
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -18704,6 +18712,28 @@ enum GroupAction {
     SignalEmpty,
 }
 
+/// Zero (including an absent or invalid override) preserves normal batching.
+fn parse_execute_chunk_size(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0)
+}
+
+fn execute_chunk_size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let size = parse_execute_chunk_size(std::env::var("LARP_EXECUTE_CHUNK_SIZE").ok().as_deref());
+        if size != 0 {
+            tracing::info!(max_lists = size, "experimental ExecuteCommandLists batch limit (LARP_EXECUTE_CHUNK_SIZE)");
+        }
+        size
+    })
+}
+
+/// Split only between closed command lists, not inside a recorded list.
+/// An empty group never issues an ExecuteCommandLists call.
+fn submission_chunks<T>(lists: &[T], limit: usize) -> std::slice::Chunks<'_, T> {
+    lists.chunks(if limit == 0 { lists.len().max(1) } else { limit })
+}
+
 /// Plans `ExecuteCommandLists` slices and fence signals for `ends`, avoiding
 /// redundant `Signal` calls when skipped no-op lists collapse adjacent write
 /// boundaries onto the same `lists` index.
@@ -18725,6 +18755,27 @@ fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ 
 #[cfg(test)]
 mod group_plan_tests {
     use super::*;
+
+    #[test]
+    fn execute_chunk_size_is_opt_in() {
+        for value in [None, Some(""), Some("bad"), Some("-1"), Some(" 0 ")] {
+            assert_eq!(parse_execute_chunk_size(value), 0);
+        }
+        assert_eq!(parse_execute_chunk_size(Some(" 2 ")), 2);
+    }
+
+    #[test]
+    fn submission_chunks_preserve_order_and_cover_every_list() {
+        let lists = [0, 1, 2, 3, 4];
+        for limit in [0, 5, 10, usize::MAX] {
+            assert_eq!(submission_chunks(&lists, limit).collect::<Vec<_>>(), vec![&lists[..]]);
+        }
+        assert_eq!(submission_chunks(&lists, 2).collect::<Vec<_>>(), vec![&lists[..2], &lists[2..4], &lists[4..]]);
+        assert_eq!(submission_chunks(&lists, 1).collect::<Vec<_>>(), lists.chunks(1).collect::<Vec<_>>());
+        for limit in [0, 1, 2, 10] {
+            assert_eq!(submission_chunks(&lists[..0], limit).count(), 0);
+        }
+    }
 
     #[test]
     fn barrier_folding_requires_shared_work_in_the_same_fence_group() {
